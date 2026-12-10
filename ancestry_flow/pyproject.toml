@@ -1,0 +1,32 @@
+[project]
+name = "ancestry-flow"
+version = "0.1.0"
+description = "Spatiotemporal inference of human dispersal from pairwise coalescence time distributions"
+requires-python = ">=3.11"
+dependencies = [
+    "jax>=0.4.30",
+    "optax",
+    "numpy",
+    "scipy",
+    "msprime",
+    "tskit",
+    "h3>=4.0",
+    "matplotlib",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "pytest-xdist"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["ancestry_flow*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "slow: tests that run msprime replicate simulations",
+]
+filterwarnings = ["ignore::DeprecationWarning"]

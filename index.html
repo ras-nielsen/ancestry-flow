@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ancestry_flow</title>
+<style>
+  body { font: 17px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+         max-width: 760px; margin: 2.5rem auto; padding: 0 1.2rem; color: #1f2328; }
+  h1 { font-size: 2rem; margin-bottom: .2rem; }
+  .tag { color: #57606a; margin-top: 0; }
+  h2 { font-size: 1.25rem; margin-top: 2.2rem; border-bottom: 1px solid #d0d7de; padding-bottom: .3rem; }
+  pre { background: #f6f8fa; padding: .8rem 1rem; overflow-x: auto; border-radius: 6px; font-size: 14px; line-height: 1.45; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 90%; }
+  a { color: #0969da; }
+  ul { padding-left: 1.3rem; }
+  footer { margin-top: 3rem; color: #57606a; font-size: 14px; }
+</style>
+</head>
+<body>
+
+<h1>ancestry_flow</h1>
+<p class="tag">Spatial population history from ancestral recombination graphs</p>
+<p><a href="https://github.com/ras-nielsen/ancestry-flow">Source code on GitHub</a></p>
+
+<h2>What it does</h2>
+<ul>
+  <li>Estimates the effective population size (Ne) of every deme on a spatial grid</li>
+  <li>Estimates the migration rate between every pair of neighbouring demes, in each direction</li>
+  <li>Lets sizes and migration change at user-specified times (epochs)</li>
+  <li>Works on rectangular lattices or hexagonal maps of real geography, with sea barriers</li>
+  <li>Uses ancient as well as present-day genomes</li>
+  <li>Gives 95% confidence intervals from blocks of the genome</li>
+  <li>Through its Python interface: migration from a distance kernel or from covariates, colonisation fronts, several species with introgression</li>
+</ul>
+<p><strong>Not yet tested thoroughly:</strong> migration from covariates, direction and terrain
+effects on colonisation fronts, several species with introgression, and the calibration
+options (details in the README).</p>
+
+<h2>How it works</h2>
+<p>For each pair of sampled genomes, the coalescence time is read along the genome from an
+ARG (e.g. inferred with SINGER or Relate, or simulated) and sorted into time bins. Under a
+structured coalescent on the grid, the program computes the expected distribution of these
+times for every pair of demes numerically, by following two lineages backward in time, and
+fits sizes and migration rates by maximising a composite likelihood.</p>
+
+<h2>Install</h2>
+<pre><code>git clone https://github.com/ras-nielsen/ancestry-flow.git
+cd ancestry-flow/ancestry_flow
+pip install -e ".[dev]"            # Python ≥ 3.11; on a GPU: pip install -U "jax[cuda12]"
+bash example/run_example.sh       # simulated 3×3 grid with a barrier</code></pre>
+
+<h2>Run</h2>
+<p>1. A samples table linking each tskit sample node to a deme (and, for ancient genomes, its age in generations):</p>
+<pre><code>node    deme    time
+0       0       0
+1       0       0
+2       4       1200</code></pre>
+<p>2. Count coalescence times from the tree sequences (one <code>--trees</code> per chromosome):</p>
+<pre><code>python -m ancestry_flow.extract --samples samples.tsv \
+    --trees chr1.trees --trees chr2.trees --t-spatial 60000 --out counts.npz</code></pre>
+<p>3. Fit:</p>
+<pre><code>python -m ancestry_flow.grid_fit --counts counts.npz --grid lattice:3x3 \
+    --min-time 300 --out fit</code></pre>
+<p><code>--min-time</code> leaves out the youngest time bins, which are very noisy
+with few genomes per deme (see the README).</p>
+<p>Results: <code>fit_sizes.tsv</code> (Ne per deme) and <code>fit_migration.tsv</code>
+(2Nm per directed edge), with 95% intervals. For maps, build an H3 grid and place
+samples by latitude/longitude with <code>ancestry_flow.grid.build</code> and
+<code>ancestry_flow.grid.assign</code>. Details in the
+<a href="https://github.com/ras-nielsen/ancestry-flow#readme">README</a>.</p>
+
+<footer>Rasmus Nielsen · MIT licence</footer>
+
+</body>
+</html>

@@ -40,7 +40,7 @@ Python ≥ 3.11.
 
 ```bash
 git clone https://github.com/ras-nielsen/ancestry-flow.git
-cd ancestry-flow/ancestry_flow
+cd ancestry-flow
 python -m venv ~/.venvs/ancestry_flow
 ~/.venvs/ancestry_flow/bin/pip install -e ".[dev]"
 source ~/.venvs/ancestry_flow/bin/activate

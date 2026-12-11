@@ -7,4 +7,10 @@ build/
 dist/
 .venv/
 venv/
+*.log
+*.pdf
+*.tsv
 *.npz
+!ancestry_flow/grid/data/*.npz
+example/out/
+example/data/

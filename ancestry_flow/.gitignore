@@ -1,9 +1,0 @@
-*.log
-*.pdf
-*.npz
-!ancestry_flow/grid/data/*.npz
-*.tsv
-__pycache__/
-*.egg-info/
-example/out/
-example/data/

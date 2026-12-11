@@ -6,6 +6,8 @@ params/species.py."""
 
 from __future__ import annotations
 
+import itertools
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -362,11 +364,16 @@ def test_introgression_rate_is_recovered():
           "log_two_Nm": np.full(n, -np.inf)}
     hi = {"lam": np.full((2, 2), np.inf),
           "log_two_Nm": np.full(n, np.log(100.0))}
+    # The criterion has local optima in the front start times, so start from a
+    # grid of start times (as fraction of t_spatial, not at the truth; true
+    # fractions 0.75 and 0.875) and keep the best fit.
     best, best_c = None, np.inf
-    for s in range(2):
-        start = {"lam": scen.true_lambda + 0.15 * (s - 0.5),
-                 "log_two_Nm": scen.edge_migration.zero_rates(
-                     2.0 * 2.0 ** (s - 0.5))}
+    for f0, f1 in itertools.product((0.5, 0.7, 0.9), repeat=2):
+        lam = np.array(scen.true_lambda, dtype=float)
+        lam[:, 0] -= 0.075
+        lam[0, 1], lam[1, 1] = np.log(f0), np.log(f1)
+        start = {"lam": jnp.asarray(lam),
+                 "log_two_Nm": scen.edge_migration.zero_rates(2.0)}
         r = fit_lbfgs(obj, start, max_iter=2_000, bounds=(lo, hi)).params
         c = float(obj(r).total)
         if c < best_c:

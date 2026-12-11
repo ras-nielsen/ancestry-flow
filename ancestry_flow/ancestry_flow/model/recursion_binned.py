@@ -80,6 +80,26 @@ def default_quadrature(dt, substep: bool = False, pulse: bool = True) -> str:
     return "split" if (substep and not pulse) else "strang"
 
 
+def _resolve_split(split, T: int):
+    """``(split as a (T,) int array or None, static maximum)``.
+
+    ``None`` or all ones gives ``(None, 1)``, the unsplit path (bit-identical to
+    the code before splitting existed). A traced array (sub-grid) must come with
+    its static maximum as ``(array, n_max)``.
+    """
+    if split is None:
+        return None, 1
+    if isinstance(split, tuple):
+        arr, n_max = split
+        n_max = int(n_max)
+        return (None, 1) if n_max == 1 else (jnp.asarray(arr, dtype=jnp.int32), n_max)
+    arr = np.broadcast_to(np.asarray(split, dtype=np.int64), (T,))
+    if np.any(arr < 1):
+        raise ValueError("split must be >= 1 in every step")
+    n_max = int(arr.max())
+    return (None, 1) if n_max == 1 else (jnp.asarray(arr, dtype=jnp.int32), n_max)
+
+
 MIN_CHUNKED_STEPS = 32
 """Below this many steps, checkpointing costs more than it saves."""
 
@@ -181,6 +201,7 @@ def binned_coalescence(
     quadrature: str = "auto",
     founding_pulse: jnp.ndarray | None = None,
     pulse_log_pi: jnp.ndarray | None = None,
+    split: Any = None,
 ) -> tuple[jnp.ndarray, Any]:
     """Run the backward scan.
 
@@ -224,6 +245,15 @@ def binned_coalescence(
         comparisons flip at floating-point granularity when foundings tie; pass
         :func:`model.substep.pulse_source_occupancy` to apply the
         strictly-older tie rule. See :data:`model.substep.PULSE_TOL`.
+    split : (T,) int, optional
+        Number of equal parts each step is split into (default: 1 everywhere).
+        Within step ``t`` the coalescence/migration cycle is applied
+        ``split[t]`` times with length ``dt[t] / split[t]``; sizes, rates,
+        occupancy and bin are the step's. ``log_D`` must then be the field for
+        the part, i.e. built with ``dt / split``. May be traced (on a sub-grid
+        it is gathered from the parent steps), then pass ``(array, n_max)``
+        with ``n_max`` a static Python int at least its maximum. The founding
+        pulse is applied once, at the step's deep end.
 
     Returns
     -------
@@ -245,8 +275,10 @@ def binned_coalescence(
     T = dt.shape[0]
 
     lp_step = None if log_pi is None else log_pi[:-1]
-    c = coalescence_prob(log_N[:-1], dt, lp_step)  # (T, K), whole step
-    c_half = coalescence_prob(log_N[:-1], 0.5 * dt, lp_step)  # (T, K), half step
+    split_arr, n_max = _resolve_split(split, T)
+    dt_part = dt if n_max == 1 else dt / jnp.maximum(split_arr, 1)
+    c = coalescence_prob(log_N[:-1], dt_part, lp_step)  # (T, K), whole part
+    c_half = coalescence_prob(log_N[:-1], 0.5 * dt_part, lp_step)  # (T, K), half part
     # Source weights use log_N at the deep edge (t+1). Occupancy: during the
     # step if a founding pulse handles the boundary, otherwise at the deep edge
     # (folds the founding into the migration).
@@ -310,25 +342,33 @@ def binned_coalescence(
 
             W = jax.lax.cond(jnp.any(dying_t > 0.0), admix, lambda W: W, W)
 
-        # Deep half of step t: acts on the pair's position at t + 1 but at a time
-        # inside step t, so it uses step t's occupancy and size (using t + 1's
-        # is less accurate than split). Skipped under "split", where the whole
-        # step is applied after migration.
-        if strang:
-            W = coalesce(W, ch_t, ind_t)
-
         if stencil is None:
             M = timed(backward_matrix_dense(src_w, log_D_t),
                       jnp.eye(K, dtype=log_N.dtype))
-            Gm = propagate_dense(M, W)
+            migrate = lambda X: propagate_dense(M, X)  # noqa: E731
         else:
             w = timed(backward_matrix_sparse(src_w, log_D_t, stencil), self_slot)
-            Gm = propagate_sparse(w, idx, W)
+            migrate = lambda X: propagate_sparse(w, idx, X)  # noqa: E731
 
-        # Off-diagonal entries of Gm are already correct: no source, no
-        # survival factor, because a pair in distinct pixels cannot coalesce
-        # this step.
-        W_new = coalesce(Gm, ch_t if strang else c_t, ind_t)
+        def cycle(W):
+            # Deep half of the part: acts on the pair's position at its deep
+            # end but at a time inside step t, so it uses step t's occupancy
+            # and size (using t + 1's is less accurate than split). Skipped
+            # under "split", where the whole part is applied after migration.
+            if strang:
+                W = coalesce(W, ch_t, ind_t)
+            # Off-diagonal entries after migration are already correct: no
+            # source, no survival factor, because a pair in distinct pixels
+            # cannot coalesce this part.
+            return coalesce(migrate(W), ch_t if strang else c_t, ind_t)
+
+        if n_max == 1:
+            W_new = cycle(W)
+        else:
+            n_t = xs["split"]
+            W_new = jax.lax.fori_loop(
+                0, n_max,
+                lambda j, X: jax.lax.cond(j < n_t, cycle, lambda Y: Y, X), W)
 
         if tap is not None:
             acc = tap.update(acc, W_new, t)
@@ -340,6 +380,8 @@ def binned_coalescence(
     xs = {"main": (src_weight, log_D, c, c_half, bin_indicator.T, dt, jnp.arange(T))}
     if founding_pulse is not None:
         xs["pulse"] = (src_next, jnp.asarray(founding_pulse))
+    if n_max > 1:
+        xs["split"] = split_arr
 
     (W0, acc), _ = _scan_checkpointed(body, (W_init, acc_init), xs, T, remat)
     return W0, acc

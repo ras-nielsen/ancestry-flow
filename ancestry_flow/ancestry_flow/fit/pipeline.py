@@ -105,6 +105,18 @@ class FitSpec:
     :func:`model.substep.founding_pulse` and
     :func:`model.recursion_binned.default_quadrature`.
     """
+    split_steps: int | np.ndarray = 1
+    """Split every time step (or step ``t``, given a ``(T,)`` int array) into
+    this many equal parts, each with its own coalescence and migration.
+
+    The backward matrix allows at most one move per step, which biases
+    estimates when a lineage's chance of leaving its deme within one step is
+    not small (sizes small relative to step length times summed 2Nm). Splitting
+    shortens the step for coalescence and migration alike, without changing
+    the time grid, bins, epochs or sampling times. Cost grows with the total
+    number of parts. :func:`suggest_split_steps` picks values from a fitted or
+    start ``theta``; :func:`fit` warns when its result needs more.
+    """
     dispersal: DispersalParameterisation | None = None
     use_sparse: bool = True
     remat: bool | str = "auto"
@@ -186,6 +198,15 @@ class FitSpec:
                 UserWarning, stacklevel=3)
 
     @property
+    def split_array(self) -> np.ndarray:
+        """``split_steps`` as a ``(T,)`` int array over the standard grid."""
+        T = self.scenario.time.n_steps
+        arr = np.broadcast_to(np.asarray(self.split_steps, dtype=np.int64), (T,)).copy()
+        if np.any(arr < 1):
+            raise ValueError("split_steps must be >= 1 in every step")
+        return arr
+
+    @property
     def can_substep(self) -> bool:
         """Whether the sub-grid is even defined for this model."""
         return (self.colonization is not None
@@ -196,6 +217,89 @@ class FitSpec:
     def substep_on(self) -> bool:
         """``substep`` resolved: ``"auto"`` means on wherever it is defined."""
         return self.can_substep if self.substep == "auto" else bool(self.substep)
+
+
+def _migration_field(spec: FitSpec, theta, log_N, dt):
+    """``(log_D, stencil)`` of the fitted migration model for steps of length
+    ``dt``, or ``(None, None)`` when migration is fixed by the scenario."""
+    if spec.edge_migration is not None:
+        return (spec.edge_migration.to_log_D(theta["log_two_Nm"], dt, log_N),
+                spec.edge_migration.stencil)
+    if spec.fit_dispersal:
+        # The overall migration level must be free (`migration_rate`, or
+        # `kernel_scale` if freed): per-deme multipliers cannot compensate a
+        # mis-set level, since making the self-transition dominant everywhere
+        # would need every deme's multiplier to exceed all its neighbours'.
+        cc = spec.conductance_covariates
+        if cc is not None:
+            # conductance is a linear combination of measured covariates
+            field, link, c = cc.field(theta["cov_beta"]), cc.link, None
+        else:
+            field, link = None, "log"
+            c = theta.get("c")
+            if c is None:
+                c = jnp.zeros((spec.basis.n_coef, spec.scenario.grid.n_cells))
+        log_D = spec.dispersal.to_log_D(
+            c, dt,
+            log_kernel_scale=theta.get("kernel_scale", jnp.asarray(spec.kernel_scale)),
+            log_rate=theta.get("migration_rate"),
+            conductance=field, link=link,
+        )
+        return log_D, spec.dispersal.stencil
+    return None, None
+
+
+SPLIT_TARGET = 0.1
+"""Default largest chance of leaving a deme within one part of a step.
+
+Model-only test (species check, 3x3 grid, Ne 500-3000, introgression 2Nm 0.5,
+reference 800 steps): largest leave chance per step about 0.4-0.8 gave an
+introgression estimate 7% high, about 0.04-0.08 under 1%. Above
+``SPLIT_WARN`` :func:`fit` warns.
+"""
+SPLIT_WARN = 0.2
+
+
+def leave_per_step(spec: FitSpec, theta) -> np.ndarray:
+    """``(T,)`` largest chance over demes of a lineage leaving its deme within
+    one part of each step (the step divided by ``split_steps``), at ``theta``.
+
+    Computed on the standard grid from the backward matrix's self entry,
+    ignoring colonisation occupancy.
+    """
+    from ..model.transition import backward_matrix_dense, backward_matrix_sparse
+
+    scen = spec.scenario
+    dt = jnp.asarray(scen.time.dt)
+    log_N = spec.basis.expand(theta["N"]) if spec.fit_size else scen.log_N
+    split = spec.split_array
+    log_D, st = _migration_field(spec, theta, log_N, dt / jnp.asarray(split, dt.dtype))
+    if log_D is None:
+        raise NotImplementedError("needs a fitted migration model")
+    src = jnp.asarray(log_N)[1:]
+    if st is None:
+        stay = jax.vmap(lambda a, d: jnp.diag(backward_matrix_dense(a, d)))(src, log_D)
+    else:
+        self_slot = jnp.asarray((st.idx == np.arange(st.n_cells)[:, None]) & st.mask)
+        stay = jax.vmap(lambda a, d: jnp.sum(
+            jnp.where(self_slot, backward_matrix_sparse(a, d, st), 0.0), axis=1))(src, log_D)
+    return np.asarray(1.0 - jnp.min(stay, axis=1))
+
+
+def suggest_split_steps(spec: FitSpec, theta, target: float = SPLIT_TARGET) -> np.ndarray:
+    """``(T,)`` parts per step so that, at ``theta``, no deme's chance of
+    leaving within one part exceeds ``target``. Pass as ``split_steps``.
+
+    Based on the whole-step leave chance ``q`` (computed with no splitting):
+    ``ceil(-log(1 - q) / -log(1 - target))``, the exact count for exponential
+    leaving at a constant rate.
+    """
+    from dataclasses import replace
+
+    q = leave_per_step(replace(spec, split_steps=1), theta)
+    rate = -np.log(np.clip(1.0 - q, 1e-300, 1.0))
+    n = np.ceil(rate / -np.log(1.0 - target) - 1e-9)
+    return np.maximum(n, 1).astype(np.int64)
 
 
 def make_predictor(spec: FitSpec):
@@ -214,6 +318,14 @@ def make_predictor(spec: FitSpec):
     a, b = sm.canonicalise_pairs(cells, *spec.pairs)
 
     fixed_log_N = scen.log_N
+    split = spec.split_array
+    n_split = int(split.max())
+    # migration fields are built for one part of each step
+    dt_part = dt if n_split == 1 else dt / jnp.asarray(split, dtype=dt.dtype)
+    if n_split > 1 and spec.edge_migration is None and not spec.fit_dispersal:
+        raise NotImplementedError(
+            "split_steps > 1 needs a fitted migration model (edge_migration or "
+            "fit_dispersal); a fixed scenario log_D is built for whole steps")
     # Fixed dispersal uses the DENSE path: although the sparse propagate has fewer
     # flops, reverse mode through its unrolled per-slot loop retains more
     # intermediates and value_and_grad is slower on CPU (increasingly so with K).
@@ -242,38 +354,15 @@ def make_predictor(spec: FitSpec):
             log_pi = spec.monotone.log_pi(theta["a"])
         else:
             log_pi = scen.log_pi
-        if spec.edge_migration is not None:
-            log_D = spec.edge_migration.to_log_D(theta["log_two_Nm"], dt, log_N)
-            st = spec.edge_migration.stencil
-        elif spec.fit_dispersal:
-            # The overall migration level must be free (`migration_rate`, or
-            # `kernel_scale` if freed): per-deme multipliers cannot compensate a
-            # mis-set level, since making the self-transition dominant everywhere
-            # would need every deme's multiplier to exceed all its neighbours'.
-            cc = spec.conductance_covariates
-            if cc is not None:
-                # conductance is a linear combination of measured covariates
-                field, link, c = cc.field(theta["cov_beta"]), cc.link, None
-            else:
-                field, link = None, "log"
-                c = theta.get("c")
-                if c is None:
-                    c = jnp.zeros((spec.basis.n_coef, spec.scenario.grid.n_cells))
-            log_D = spec.dispersal.to_log_D(
-                c, dt,
-                log_kernel_scale=theta.get("kernel_scale", jnp.asarray(spec.kernel_scale)),
-                log_rate=theta.get("migration_rate"),
-                conductance=field, link=link,
-            )
-            st = spec.dispersal.stencil
-        else:
+        log_D, st = _migration_field(spec, theta, log_N, dt_part)
+        if log_D is None:
             log_D, st = fixed_log_D, fixed_stencil
         _, U = binned_coalescence(
             log_N, log_D, dt, am, ind, stencil=st, tap=tap, log_pi=log_pi,
-            remat=spec.remat_on, quadrature=spec.quadrature,
+            remat=spec.remat_on, quadrature=spec.quadrature, split=split,
         )
         V = sm.lineage_locations(log_N, log_D, cells, stencil=st, log_pi=log_pi,
-                                 remat=spec.remat_on)
+                                 remat=spec.remat_on, split=split)
         return sm.predict_pairs(U, V, cells, a, b)
 
     return jax.jit(predict)
@@ -317,8 +406,13 @@ def _predict_substep(spec: FitSpec, theta, log_N, anc_mass, a, b):
     sampled_hits = sub_mod.edge_indicator(sub, edges[scen.cells.sampled_steps])
     tap = sm.column_tap(scen.cells, scen.time.n_bins, hits=cell_hits)
 
+    split_np = spec.split_array
+    n_split = int(split_np.max())
+    split_sub = sub_mod.gather(jnp.asarray(split_np, dtype=jnp.int32), sub)
+    dt_part = sub.dt if n_split == 1 else sub.dt / split_sub.astype(sub.dt.dtype)
+    split_arg = None if n_split == 1 else (split_sub, n_split)
     if spec.edge_migration is not None:
-        log_D = spec.edge_migration.to_log_D(theta["log_two_Nm"], sub.dt, log_N_sub)
+        log_D = spec.edge_migration.to_log_D(theta["log_two_Nm"], dt_part, log_N_sub)
         st = spec.edge_migration.stencil
     else:
         raise NotImplementedError("substep=True is wired for edge_migration only")
@@ -333,12 +427,12 @@ def _predict_substep(spec: FitSpec, theta, log_N, anc_mass, a, b):
     _, U = binned_coalescence(
         log_N_sub, log_D, sub.dt, anc_mass, ind_sub, stencil=st, tap=tap,
         log_pi=log_pi, remat=spec.remat_on, quadrature=quad, founding_pulse=pulse,
-        pulse_log_pi=pulse_log_pi,
+        pulse_log_pi=pulse_log_pi, split=split_arg,
     )
     V = sm.lineage_locations(log_N_sub, log_D, scen.cells, stencil=st, log_pi=log_pi,
                              founding_pulse=pulse, pulse_log_pi=pulse_log_pi,
                              hits=(cell_hits, sampled_hits), dt=sub.dt,
-                             remat=spec.remat_on)
+                             remat=spec.remat_on, split=split_arg)
     return sm.predict_pairs(U, V, scen.cells, a, b)
 
 
@@ -880,4 +974,26 @@ def fit(
     if release and best is not None and "log_two_Nm" in best:
         best = _release(best, end_obj, specs[-1],
                         None if bounds is None or bounds is False else bounds)
+    if best is not None:
+        _warn_if_steps_too_long(specs[-1], best)
     return best, best_history
+
+
+def _warn_if_steps_too_long(spec: FitSpec, theta) -> None:
+    """Warn when the fitted model leaves a deme too often within one step."""
+    if spec.edge_migration is None and not spec.fit_dispersal:
+        return
+    try:
+        q = leave_per_step(spec, theta)
+    except Exception:  # noqa: BLE001 -- a diagnostic must not break a fit
+        return
+    if np.max(q) > SPLIT_WARN:
+        import warnings
+
+        warnings.warn(
+            f"at the fitted parameters a lineage leaves its deme with chance up "
+            f"to {np.max(q):.2f} within one time step (in {int(np.sum(q > SPLIT_WARN))} "
+            f"of {len(q)} steps); the model allows one move per step, which "
+            f"biases estimates. Refit with FitSpec(split_steps="
+            f"suggest_split_steps(spec, theta)) or more time steps (--steps).",
+            UserWarning, stacklevel=3)

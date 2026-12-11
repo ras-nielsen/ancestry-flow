@@ -146,6 +146,7 @@ def lineage_locations(
     hits: tuple[jnp.ndarray, jnp.ndarray] | None = None,
     dt: jnp.ndarray | None = None,
     remat: bool = False,
+    split=None,
 ) -> jnp.ndarray:
     """``V`` of shape ``(C, S, K)`` -- lineage location distributions.
 
@@ -169,6 +170,10 @@ def lineage_locations(
 
     ``remat`` checkpoints the backward pass exactly as the pair recursion does
     (the carry here is ``(C, K)`` rather than ``(B, K, K)``).
+
+    ``split`` -- as in the pair recursion: step ``t``'s migration is applied
+    ``split[t]`` times, and ``log_D`` is the field for one part. Must match
+    what the pair recursion was given.
     """
     if founding_pulse is not None and log_pi is None:
         raise ValueError("founding_pulse requires log_pi")
@@ -212,12 +217,18 @@ def lineage_locations(
             M = backward_matrix_dense(src_w, log_D_t)
             if live is not None:
                 M = jnp.where(live, M, jnp.eye(K, dtype=M.dtype))
-            V = V @ M
+            move = lambda X: X @ M  # noqa: E731
         else:
             w = backward_matrix_sparse(src_w, log_D_t, stencil)
             if live is not None:
                 w = jnp.where(live, w, self_slot)
-            V = push(V, w)
+            move = lambda X: push(X, w)  # noqa: E731
+        if n_max == 1:
+            V = move(V)
+        else:
+            n_t = xs["split"]
+            V = jax.lax.fori_loop(
+                0, n_max, lambda j, X: jax.lax.cond(j < n_t, move, lambda Y: Y, X), V)
 
         # founding admixtures at the deep boundary of step t, skipped on
         # intervals with no founding. Same gate as the pair recursion; see
@@ -246,6 +257,10 @@ def lineage_locations(
     xs = {"main": (src_weight, log_D, jnp.arange(T))}
     if dt is not None:
         xs["dt"] = jnp.asarray(dt)
+    from .recursion_binned import _resolve_split
+    split_arr, n_max = _resolve_split(split, T)
+    if n_max > 1:
+        xs["split"] = split_arr
     if founding_pulse is not None:
         xs["pulse"] = (
             ancestral_weight(log_N[1:],
